@@ -1,0 +1,4 @@
+image          = "ghcr.io/owner/repo:FULL_COMMIT_SHA"
+github_subject = "repo:OWNER@ID/REPO@ID:ref:refs/heads/main"
+alert_email    = "you@example.com"
+chaos_key      = "REPLACE_WITH_LONG_RANDOM_VALUE"

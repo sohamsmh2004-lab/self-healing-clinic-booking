@@ -1,0 +1,100 @@
+name: test-build-deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: Make the new revision fail its check
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: deploy
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt pytest && python -m pytest -q
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "1.17.2" }
+      - run: terraform -chdir=infra fmt -check -diff -recursive
+      - run: terraform -chdir=infra init -backend=false && terraform -chdir=infra validate
+  build:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.img.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: img
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: docker build --build-arg GIT_SHA=$GITHUB_SHA -t ${{ steps.img.outputs.image }} .
+      - run: docker push ${{ steps.img.outputs.image }}
+  deploy:
+    needs: build
+    if: vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      APP: ca-clinic
+      RG: rg-clinic
+      IMAGE: ${{ needs.build.outputs.image }}
+      FAIL: ${{ inputs.simulate_failure || false }}
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Release with automatic rollback
+        run: |
+          set -euo pipefail
+          traffic() { az containerapp ingress traffic set -n $APP -g $RG --revision-weight "$@" -o none; }
+          check() { # url, expected revision
+            for i in $(seq 1 24); do
+              body=$(curl -fsS --max-time 20 "$1/ready" || true)
+              [[ "$body" == *"\"revision\":\"$2\""* ]] && return 0
+              sleep 5
+            done
+            return 1
+          }
+          OLD=$(az containerapp ingress traffic show -n $APP -g $RG --query '[?weight>`0`] | [0].revisionName' -o tsv)
+          [ -n "$OLD" ] || OLD=$(az containerapp show -n $APP -g $RG --query properties.latestReadyRevisionName -o tsv)
+          [ -n "$OLD" ] || { echo "::error::No healthy revision found"; exit 1; }
+          PUBLIC=$(az containerapp show -n $APP -g $RG --query properties.configuration.ingress.fqdn -o tsv)
+          traffic "$OLD=100"
+          SUFFIX=r$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT
+          NEW=$APP--$SUFFIX
+          DONE=false
+          finish() {
+            $DONE && return
+            trap - EXIT
+            set +e
+            echo "::error::Release failed. Restoring $OLD"
+            if traffic "$OLD=100" && check "https://$PUBLIC" "$OLD"; then
+              echo "Rollback verified: $OLD is serving."
+              az containerapp revision deactivate -n $APP -g $RG --revision $NEW -o none || echo "::warning::Could not deactivate $NEW"
+            else
+              echo "::error::ROLLBACK NOT VERIFIED. Run: az containerapp ingress traffic set -n $APP -g $RG --revision-weight $OLD=100"
+            fi
+            exit 1
+          }
+          trap finish EXIT
+          trap 'exit 1' INT TERM
+          az containerapp update -n $APP -g $RG --image $IMAGE --revision-suffix $SUFFIX --set-env-vars FAIL_READY=$FAIL -o none
+          HOST=$(az containerapp revision show -n $APP -g $RG --revision $NEW --query properties.fqdn -o tsv)
+          check "https://$HOST" "$NEW"
+          traffic "$NEW=100" "$OLD=0"
+          check "https://$PUBLIC" "$NEW"
+          DONE=true
+          az containerapp revision deactivate -n $APP -g $RG --revision $OLD -o none || echo "::warning::Could not deactivate $OLD"
