@@ -10,6 +10,7 @@ Clinics lose bookings when a booking site crashes or a bad update ships. This ap
 
 **Stack:** Python, Flask, Gunicorn, HTML/CSS, Pytest, Docker, GitHub Actions, GHCR, Terraform, Azure Container Apps, Table Storage, Managed Identity, Azure Monitor.
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/sohamsmh2004-lab/self-healing-clinic-booking?utm_source=readme&utm_medium=badge)
 ## Architecture
 ```mermaid
 flowchart LR
